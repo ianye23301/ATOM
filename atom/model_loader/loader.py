@@ -189,6 +189,12 @@ def load_model(
         ):
             if load_dummy:
                 continue
+            # For multimodal wrapper models (e.g. Kimi-K2.5), skip
+            # vision/projector weights and strip the language_model prefix.
+            if name.startswith(("vision_tower.", "mm_projector.")):
+                continue
+            if name.startswith("language_model."):
+                name = name[len("language_model."):]
             if name.endswith("kv_scale") or "inv_freq" in name:
                 continue
             if spec_decode:

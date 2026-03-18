@@ -48,6 +48,7 @@ from aiter.ops.triton.fused_fp8_quant import (
 from aiter.ops.triton.fused_mxfp4_quant import (
     fused_reduce_rms_mxfp4_quant,
     fused_rms_mxfp4_quant,
+    mxfp4_quant_shuffled,
 )
 from aiter.ops.triton.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits
 from aiter.rotary_embedding import get_rope
@@ -817,6 +818,21 @@ class DeepseekV2MoE(nn.Module):
                     prefix=f"{prefix}.shared_experts",
                 )
 
+    def process_weights_after_loading(self):
+        # Convert correction_bias to bf16 to match gate output dtype and avoid
+        # per-step bfloat16_copy kernels in the grouped_topk gate kernel.
+        # The AITER biased_grouped_topk_hip kernel requires
+        # gating_output.dtype == correction_bias.dtype.
+        # Gate output is bf16 (ReplicatedLinear with otype=bf16).
+        bias = getattr(self.gate, "e_score_correction_bias", None)
+        if bias is not None and bias.dtype != torch.bfloat16:
+            self.gate.e_score_correction_bias = nn.Parameter(
+                bias.data.to(torch.bfloat16), requires_grad=False
+            )
+            self.experts.e_score_correction_bias = (
+                self.gate.e_score_correction_bias
+            )
+
     def _forward_dual_stream(
         self,
         hidden_states: torch.Tensor,
@@ -1579,12 +1595,13 @@ class DeepseekV2DecoderLayer(nn.Module):
                 self.quant_dtype == dtypes.fp8 or self.quant_dtype == dtypes.fp4x2
             ) and use_triton_gemm():
                 self.fuse_input_norm_quant = True
-                if self.fuse_ar_input_norm:
-                    self.fuse_ar_input_norm = False
-                    if layer_idx == 0:
-                        logger.info(
-                            "Warning: Because ATOM_ENABLE_DS_INPUT_RMSNORM_QUANT_FUSION is turned on, AR + RMS fusion is turned off for input_layernorm and reduce_results is re-enabled for first k dense layer down_proj"
-                        )
+                # NOTE: fuse_ar_input_norm is kept True when quant fusion is enabled.
+                # The forward path handles both: AR+RMSNorm (HIP) then quant-only (Triton).
+                if self.fuse_ar_input_norm and layer_idx == 0:
+                    logger.info(
+                        "Info: AR+RMSNorm fusion and quant fusion both enabled for input_layernorm. "
+                        "MoE/MLP AllReduce deferred into input_layernorm."
+                    )
             else:
                 if layer_idx == 0:
                     logger.info(
@@ -1635,7 +1652,21 @@ class DeepseekV2DecoderLayer(nn.Module):
         residual: Optional[torch.Tensor],
     ) -> torch.Tensor:
         # Self Attention
-        if self.fuse_input_norm_quant:
+        if (
+            self.fuse_input_norm_quant
+            and self.input_layernorm.fused_allreduce
+            and self.quant_dtype == dtypes.fp4x2
+            and residual is not None
+        ):
+            # AR + RMSNorm (HIP fused kernel) then MXFP4 quant-only (Triton)
+            # This path is used when MoE defers its AllReduce into input_layernorm.
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            hidden_states_quant, hidden_states_quant_scale = mxfp4_quant_shuffled(
+                hidden_states, shuffle=True, scale_shuffle_padding=True,
+            )
+            hidden_states = (hidden_states_quant, hidden_states_quant_scale)
+
+        elif self.fuse_input_norm_quant:
             assert self.quant_dtype is not None
             weight = self.input_layernorm.weight
             eps = self.input_layernorm.eps

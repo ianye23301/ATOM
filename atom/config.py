@@ -574,7 +574,7 @@ _CONFIG_REGISTRY: dict[str, str] = {
 }
 
 
-def get_hf_config(model: str) -> PretrainedConfig:
+def get_hf_config(model: str, trust_remote_code: bool = False) -> PretrainedConfig:
     config_dict, _ = PretrainedConfig.get_config_dict(
         model,
     )
@@ -594,7 +594,21 @@ def get_hf_config(model: str) -> PretrainedConfig:
             # code_revision=code_revision,
             token=_get_hf_token(),
         )
-    return AutoConfig.from_pretrained(model)
+    config = AutoConfig.from_pretrained(model, trust_remote_code=trust_remote_code)
+
+    # For multimodal wrapper models (e.g. Kimi-K2.5), extract the text backbone
+    # config so ATOM can use the underlying architecture directly.
+    text_config = getattr(config, "text_config", None)
+    if text_config is not None and hasattr(text_config, "architectures"):
+        # Carry over quantization_config from the wrapper if the text
+        # backbone doesn't have its own.
+        if not hasattr(text_config, "quantization_config") and hasattr(
+            config, "quantization_config"
+        ):
+            text_config.quantization_config = config.quantization_config
+        return text_config
+
+    return config
 
 
 def get_generation_config(model: str) -> GenerationConfig:
@@ -817,7 +831,7 @@ class Config:
         # assert os.path.isdir(self.model)
 
         assert 1 <= self.tensor_parallel_size <= 8
-        self.hf_config = get_hf_config(self.model)
+        self.hf_config = get_hf_config(self.model, self.trust_remote_code)
         if not hasattr(self.hf_config, "rope_parameters"):
             # Compatible with both transformers < 5
             rope_params = getattr(self.hf_config, "rope_scaling", {})
